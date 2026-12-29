@@ -6,8 +6,9 @@ Use this reference across **Stage 3 (Baselines)**, **Stage 5 (Review Loop)**, an
 
 ## 1. Silicon Roofline Measurement Rules
 
-1. **Cold-cache bandwidth (true decode ceiling):**
-   - Measure read-only and read/write streaming over buffers at least 4–8× larger than the largest on-chip cache (L3/LLC/SLC), rotating or flushing cache lines between timed iterations.
+1. **Memory bandwidth rooflines (cold-DRAM & warm-cache):**
+   - Measure cold-cache read-only and read/write streaming over buffers at least 4–8× larger than the largest on-chip cache (L3/LLC/SLC), rotating or flushing cache lines between timed iterations.
+   - When an architecture reuses a small weight block repeatedly per token (e.g., looped/recurrent-depth cores), also measure warm L2/L3/SRAM working-set bandwidth at that core's exact byte footprint so decode rooflines reflect true cache residency rather than underestimating against cold DRAM.
    - Report median and min latency alongside achieved GB/s and `%` of theoretical bus bandwidth.
    - **CPU-only sweep:** Sweep thread counts, physical vs. SMT cores, performance vs. efficiency cores (on hybrid CPUs), and NUMA-local vs. NUMA-remote allocations to find the true peak-bandwidth core set and thread count.
 2. **Compute roofline (true prefill / batched ceiling):**
@@ -30,7 +31,7 @@ Every entry in `BENCHMARKS.md` must be reproducible and free of confounding fact
 - **Interleaved A/B testing:** When comparing engine revisions or comparing against an external reference engine/framework, run them back-to-back / interleaved in the same power and thermal state on identical prompts, token counts, sampling parameters, and reasoning settings.
 - **Beware clock-regime traps:** Re-verify every micro-optimization under full target steady-state clocks and power—tile sizes or Split-K settings tuned while thermally throttled or on battery can regress at full bandwidth.
 - **Workload-matched metrics:**
-  - Single-stream / long-context: prompt prefill (`pp`), decode (`tg`), speculative acceptance & `tok/cycle`, multimodal preprocessing + encoder latency (when enabled), `%` of theoretical and Stage 3 measured silicon rooflines.
+  - Single-stream / long-context: prompt prefill (`pp`), decode/generation (`tg`), speculative acceptance & `tok/cycle`, average loop/refinement steps per token or block (when adaptive/iterative), multimodal preprocessing + encoder latency (when enabled), `%` of theoretical and Stage 3 measured silicon rooflines.
   - Batched multi-user serving (when selected in Stage 1): `TTFT`, `ITL`/TPOT (`p50`/`p95`), and aggregate throughput (`tok/s`) across concurrency sweeps (`B = 1, 2, 4, 8, ...`).
 
 ---
@@ -47,9 +48,9 @@ Require every milestone to pass automated gates before sign-off:
 - **Warm-cache coherency test (non-coherent / software-managed shared-memory paths):** Explicitly test `Device A read → Device B overwrite → Device A read` on an already-warm cache line so stale cache-visibility bugs fail immediately instead of passing on cold buffers.
 - **Microkernel numerical parity:** Compare custom kernels against an independent FP64/FP32 reference on both synthetic edge shapes (tiny dims, non-multiple tails, zero/extreme values, `NaN`/subnormal checks) and real weights loaded from the engine's loader.
 - **Tokenizer & template parity gate:** Verify native encode/decode token-ID-for-token-ID against the checkpoint's reference tokenizer—including chat templates, roles, UTF-8/emoji, and reasoning/tool tags **when present** (raw encode/decode for base models).
-- **End-to-end reference forward & modality parity gate:** Verify 1-layer and full-model logits / top-k agreement / greedy continuation on real weights against the checkpoint's reference implementation (or reference runtime / exact dequant math when no modeling script exists), plus media preprocessing + encoder parity when multimodal is enabled, and live coherence / clean EOS sanity checks.
+- **End-to-end reference forward & modality parity gate:** Verify traced intermediate checkpoints (critical for novel/looped/dynamic-depth/diffusion architectures—including early-exit halting decisions and multi-step state evolution), 1-layer, and full-model logits / top-k agreement / greedy continuation on real weights against the checkpoint's reference implementation (or reference runtime / exact dequant math when no modeling script exists), plus media preprocessing + encoder parity when multimodal is enabled, and live coherence / clean EOS sanity checks.
 - **Determinism & runtime equivalence:**
-  - Greedy (`temp=0`) outputs are 100% bit-exact across repeated runs.
+  - Deterministic (`temp=0` / fixed-seed) outputs are 100% bit-exact across repeated runs.
   - On GPU/accelerator targets, execution-graph mode matches eager mode bit-for-bit.
   - Multi-device / heterogeneous equivalence: when the model fits on one device, compare against single-device output (allowing for floating-point reduction-order differences on near-tie logits); when the model only fits sharded across devices, verify layer-by-layer and full-model logit parity against a distributed or CPU-offloaded reference run.
   - Speculative decoding preserves exact greedy output (and exact distribution under stochastic verification).

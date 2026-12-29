@@ -20,7 +20,7 @@ Never force a narrow engine into a generic file format that causes lossy re-quan
 | **GPU / Accelerator Full Precision (`FP16`/`BF16`/`FP8`) with standard shapes** | Direct zero-copy mapping of the source checkpoint (e.g., `safetensors`, `GGUF`, or raw binary) when native layout matches vendor BLAS/tensor loads—or a minimal pre-stacked binary if fusing parallel projections gives a measured win | Avoids unnecessary conversion time and duplicate disk usage |
 
 ### Universal Container & Converter Rules
-1. **Header & integrity:** Versioned magic, architecture/quant metadata, tensor descriptors (shape, dtype, quant mode, group/block size, row stride padding, per-tensor norm/scaling flags, byte offset/size), lazy-mappable multimodal encoder/projector segment offsets (when enabled), and payload checksum (CRC32/SHA).
+1. **Header & integrity:** Versioned magic, architecture/quant metadata, tensor descriptors (shape, dtype, quant mode, group/block size, row stride padding, per-tensor norm/scaling flags, reuse-tier hints when weight reuse is skewed, byte offset/size), lazy-mappable multimodal encoder/projector segment offsets (when enabled), and payload checksum (CRC32/SHA).
 2. **Pre-baked anti-aliasing stride padding:** Power-of-2 row byte strides frequently trigger DRAM channel or cache-bank aliasing during GEMV/skinny-GEMM reads, collapsing bandwidth by 2–3×. Measure per-shape bandwidth; pad aliased rows by one cache line (e.g., `+64 B` or `+128 B`) on disk and pass `packed_row_stride_bytes` to kernels.
 3. **Pre-stacked projections:** Where architectures apply multiple linear layers to an identical input (e.g., parallel attention or gated-FFN input projections), concatenate them offline to cut launch overhead without load-time RAM spikes.
 4. **Streaming conversion AND row-chunked streaming verification:** Stream both conversion and bit-exact verification layer-by-layer / row-chunked (safely resolving tensors whose sub-components span multiple source shards). Never materialize full embedding or vocabulary-output tables in FP32 during verification—row-chunked verification prevents host OOMs while proving **0 bit mismatches**.
@@ -60,7 +60,7 @@ $$\sum_{k \in g} w_k x_k = \text{scale}_g \cdot s_x \cdot \left( \sum_{k \in g} 
 ## 3. Core Kernel, Architecture, Modality & Serving Patterns
 
 ### Decode (`M = 1` or Small `M` — Bandwidth-Bound)
-- **Objective:** Reach ≥90–95% of Stage 3 measured cold-cache sustained memory bandwidth.
+- **Objective:** Reach ≥90–95% of the applicable Stage 3 memory bandwidth roofline (cold-cache DRAM for streamed weights, or warm L2/L3/SRAM working-set bandwidth for cache-resident looped cores).
 - **Coalescing & load width:** Use widest aligned memory loads; unpack quantized weights in registers with `0` unintended spills.
 - **Wave/thread balance:** Use Split-K (with fast reduction epilogue) when output dimension `N` is small relative to `K` (e.g., attention-output or MLP-down projections) or total output tiles cannot saturate all compute units.
 - **Kernel fusion:** Fuse adjacent memory-bound chains (`norm + quant/sum`, `gated-activation + quant/sum`, `residual add + norm`, `Q/K/V positional encoding + KV write`) to avoid extra DRAM round-trips.
@@ -83,6 +83,11 @@ $$\sum_{k \in g} w_k x_k = \text{scale}_g \cdot s_x \cdot \left( \sum_{k \in g} 
 - Implement parallel chunked-scan prefill (`M >> 1`) alongside single-step fused state-update decode (`M = 1`), keeping recurrent and short-conv states in high precision.
 - If paired with speculative decoding, support lightweight state snapshot/checkpointing or multi-step tree/block updates so rejected tokens roll back cleanly without recomputing from prompt start.
 
+### Looped, Dynamic-Depth & Iterative / Diffusion Execution
+- **Weight-reused / looped blocks:** Pin or group looped core weights contiguously to maximize L2/L3/SRAM residency across iterations (using hardware L2 persistence hints where exposed), and implement exact per-step `(layer, loop_step)` vs. shared/overwritten KV and residual-injection semantics verified from the Stage 0 live trace.
+- **Dynamic control flow (adaptive early exit / mixture-of-depths):** Capture GPU/accelerator execution graphs **per loop step or block** with a lightweight halt/routing check between captures rather than forcing one monolithic full-pass graph. In batched serving, compact active tokens as requests/tokens halt mid-loop and match the reference model's exact attention semantics for early-exited positions (e.g., carrying forward final state/KV or masking).
+- **Non-autoregressive / iterative refinement (e.g., block-diffusion LLMs):** Treat multi-token masked/denoising block steps as compute-bound tiled GEMM + bidirectional block attention over $T$ refinement steps, caching finalized prefix blocks incrementally when supported by the architecture.
+
 ### Multimodal Pipelines (When Selected in Stage 1)
 - Implement exact media preprocessing (image resize/tile/patchify/normalize, audio resampling/mel-spectrograms) matched to the reference processor.
 - Lazy-map encoder/projector weights on demand, run compute-bound encoder passes on the fastest compute engine (or auxiliary accelerator), splice projected embeddings with exact positional IDs (e.g., 2D/3D mRoPE) or cross-attention KV, and wire any native multimodal decoder heads.
@@ -94,6 +99,6 @@ $$\sum_{k \in g} w_k x_k = \text{scale}_g \cdot s_x \cdot \left( \sum_{k \in g} 
 - **Bucketed execution graphs (GPU/accelerator):** Capture decode graphs for discrete batch buckets (e.g., `B ∈ {1, 2, 4, 8, 16, 32}`) with masked padding slots.
 
 ### Runtime Execution, Sampling & Heterogeneous Teardown
-- **GPU/accelerator launch & sampling:** Capture steady-state decode/verify/draft loops in execution graphs/command buffers (or segmented graphs around host-offloaded layers), updating positions/lengths via tiny async device writes; apply any model-specific logit transforms and top-K/argmax on-device (guarding partial-wave/warp uniformity at non-power-of-2 vocab tails, and combining per-rank top-K across ranks when output projections are vocab-sharded).
+- **GPU/accelerator launch & sampling:** Capture steady-state decode/verify/draft loops in execution graphs/command buffers (or per-step/segmented graphs around dynamic control flow or host-offloaded layers), updating positions/lengths via tiny async device writes; apply any model-specific logit transforms and top-K/argmax on-device (guarding partial-wave/warp uniformity at non-power-of-2 vocab tails, and combining per-rank top-K across ranks when output projections are vocab-sharded).
 - **CPU execution:** Run a persistent hybrid spin-then-park thread pool pinned to the winning physical-core/NUMA set with pre-allocated per-thread scratch arenas.
 - **Heterogeneous / multi-device hygiene:** Keep accelerator context / program-image reloads at `0` across steady-state layers, separate cached read-only weights from coherent cross-device scratch where non-coherent, and drain all async queues before LIFO unmap/teardown.

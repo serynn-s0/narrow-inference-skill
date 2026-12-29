@@ -24,7 +24,7 @@ Gather real measurements and capabilities from the live system before designing 
 ## 2. Placement & Strategy by Hardware Class
 
 ### A. Discrete Single GPU
-- **Regimes:** Single-stream decode is VRAM-bandwidth-bound; prefill and high-batch serving are Tensor/Matrix-Core compute-bound.
+- **Regimes:** Bandwidth-bound steps (e.g., `M=1` autoregressive decode) are VRAM-bandwidth-bound; compute-bound steps (e.g., prefill, high-batch serving, or multi-token iterative block generation) are Tensor/Matrix-Core compute-bound.
 - **Weight residency:** Keep all hot weights and KV/state caches in device VRAM. If the checkpoint exceeds VRAM, offer/evaluate fitting the model via hardware-native quantization before falling back to host offloading.
 - **Offloading (when model exceeds VRAM):**
   - **Dense / hybrid / SSM models:** Pin hot layers and states in VRAM and split remaining layers onto host memory—either streaming pinned weights over the host interconnect overlapped with compute, or executing cold layers on CPU when interconnect bandwidth is slower than CPU DRAM bandwidth. Capture segmented GPU graphs around host-executed boundaries.
@@ -33,8 +33,8 @@ Gather real measurements and capabilities from the live system before designing 
 
 ### B. Unified-Memory APU / SoC (Shared CPU + GPU [+ Optional NPU/Accelerator])
 - **Shared memory bus rule:** Every compute engine shares the same physical DRAM bus.
-  - **Decode (bandwidth-bound):** Run exclusively on the highest-bandwidth compute engine (typically the GPU). Do **not** stream weights concurrently on a second engine during decode—shared bus contention typically costs more than it gains.
-  - **Prefill (compute-bound):** When prompt chunks are large enough that each engine uses a small fraction of DRAM bandwidth, splitting compute across GPU + auxiliary accelerator (or GPU + CPU matrix engine) over **one shared zero-copy weight copy** can beat single-device prefill.
+  - **Bandwidth-bound steps (e.g., `M=1` autoregressive decode):** Run exclusively on the highest-bandwidth compute engine (typically the GPU). Do **not** stream weights concurrently on a second engine during bandwidth-bound decode—shared bus contention typically costs more than it gains.
+  - **Compute-bound steps (e.g., prefill, high-batch serving, or multi-token block generation):** When chunks/blocks are large enough that each engine uses a small fraction of DRAM bandwidth, splitting compute across GPU + auxiliary accelerator (or GPU + CPU matrix engine) over **one shared zero-copy weight copy** can beat single-device execution.
 - **Dual power-regime check (critical on shared-TDP SoCs/laptops):** Always benchmark heterogeneous vs. single-device prefill in **both boost/peak power and sustained/TDP-capped power regimes**. Two engines sharing one power rail can beat single-device under sustained TDP limits while losing to single-device boost (or vice versa); choose the default based on the user's actual sustained regime.
 - **Platform memory pools & coherency:** Probe whichever pools the platform exposes (e.g., private/device-local vs. shared/hardware-coherent on Metal, or cacheable non-coherent vs. coherent shared pools on discrete/HSA unified runtimes). Place read-only weights in the highest-caching zero-copy pool so GPU L2/LLC works at full speed; place cross-device activations/scratch in coherent buffers (or insert explicit cache flush/invalidate barriers when non-coherent).
 - **Zero load-time duplication:** On memory-constrained unified systems, never duplicate weights in RAM to repack or concatenate projections at startup—bake the exact layout on disk aligned to the OS page size (`4 KiB`/`16 KiB`/`64 KiB`) and map once.
@@ -65,6 +65,10 @@ Gather real measurements and capabilities from the live system before designing 
 - **Hybrid Attention / Sliding-Window / Recurrent / SSM Models:**
   - Keep fixed-size states (sliding-window KV caches, recurrent/SSM states, conv states) in high precision—their memory footprint is tiny and constant regardless of context length.
   - Quantize KV caches only on global/full-attention layers and only when context length or memory pressure warrants it.
+- **Looped / Recurrent-Depth, Dynamic-Depth & Iterative / Diffusion Models:**
+  - **Cache-resident weight reuse:** When a small core block iterates $R\times$ per token, unique core weights may fit inside L2/L3/SLC or on-chip SRAM—pin high-reuse core weights in the fastest memory tier (VRAM, L2 persistence window, SRAM, or local NUMA node) while once-per-step embeddings/prelude/coda live in slower tiers if memory is tight, and benchmark against warm-cache ceilings rather than cold-DRAM bandwidth alone.
+  - **State-bandwidth flip:** If each loop iteration maintains its own KV cache, total KV traffic scales with $R \times \text{seq\_len}$ and decode becomes KV-bandwidth-bound much earlier than in a standard transformer.
+  - **Compute-bound generation:** Iterative block-diffusion or multi-token refinement models run bidirectional block passes over $T$ denoising steps—treat generation as tiled compute-bound GEMM/attention rather than `M = 1` memory-bound decode.
 - **Multimodal Models (Vision / Audio / Omni):** Keep auxiliary encoders/decoders lazy-mapped and resident only when multimodal inputs are present; offload compute-bound encoder passes to an auxiliary accelerator when available.
 - **Speculative Decoding / Multi-Token Prediction (MTP):**
   - Turns bandwidth-bound `M=1` decode into `M=K` skinny-GEMM verification, amortizing weight reads across `K` tokens.
