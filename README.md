@@ -8,4 +8,4 @@ Clone or copy this repository into your agent's skills directory (for example `~
 
 ## Usage
 
-Paste a model checkpoint or repository and invoke the skill. It probes your hardware and checkpoint, asks brief goal-framing questions (workload, quality vs. speed, compute scope, memory/context budget), then runs autonomously to produce a tuned engine, packed weight format, roofline benchmarks, CLI, and local OpenAI-compatible server.
+Paste a model checkpoint or repository and invoke the skill. It probes your hardware and checkpoint, asks brief goal-framing questions (workload, quality vs. speed, compute scope, memory/context budget), then runs autonomously to produce a tuned engine, packed weight layout, roofline benchmarks, CLI, and optional local OpenAI-compatible server.
